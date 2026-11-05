@@ -343,6 +343,8 @@ export type SpecImportReport = {
     offersCreated?: number;
     pricesUpdated?: number;
     salesUpdated?: number;
+    competitorsCreated?: number;
+    competitorsUpdated?: number;
   };
   prices?: Array<{
     key: string;
