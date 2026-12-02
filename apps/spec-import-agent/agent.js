@@ -31,11 +31,17 @@ import { fileURLToPath } from "node:url";
 import { readSpecFile } from "./lib/readSpec.js";
 import { buildDrawingPlan, diffProjectComponents, matchProject, normalizeArticle } from "./lib/plan.js";
 import {
+  INCLUDED_COMMENT,
+  PRICE_COMMENT_PREFIX,
+  coveredContacts,
+  diffCompetitors,
   diffProjectLine,
   lineComment,
   lineStatus,
   matchCatalog,
   matchPriceProject,
+  mergeOzon,
+  mergeSalesHistory,
   nextSupplierCode,
   offerArticle,
   oemKey,
@@ -190,7 +196,7 @@ async function main() {
   const report = { startedAt: new Date().toISOString(), apply: args.apply, server: config.serverUrl, drawings: [] };
   const totals = {
     drawings: 0, projectsCreated: 0, catalogCreated: 0, catalogFilled: 0, added: 0, updated: 0, extra: 0, removed: 0, errors: 0,
-    suppliersCreated: 0, offersCreated: 0, pricesUpdated: 0, salesUpdated: 0,
+    suppliersCreated: 0, offersCreated: 0, pricesUpdated: 0, salesUpdated: 0, competitorsCreated: 0, competitorsUpdated: 0,
   };
   const catalogPlanned = new Set(); // в режиме отчёта не считать одно и то же новое комплектующее дважды
 
@@ -330,7 +336,8 @@ async function main() {
       `позиций спецификации +${totals.added} / изменено ${totals.updated} / удалено ${totals.removed} / лишних ${totals.extra}, ` +
       `чертежей загружено/обновлено ${totals.drawings}, ` +
       `свод цен: поставщиков +${totals.suppliersCreated}, кроссировок +${totals.offersCreated}, ` +
-      `цен обновлено ${totals.pricesUpdated}, продаж обновлено ${totals.salesUpdated}, ошибок ${totals.errors}`,
+      `цен обновлено ${totals.pricesUpdated}, продаж обновлено ${totals.salesUpdated}, ` +
+      `продавцов Ozon +${totals.competitorsCreated} / изменено ${totals.competitorsUpdated}, ошибок ${totals.errors}`,
   );
   if (!args.apply) console.log("Ничего не записано. Для применения: node agent.js --apply");
   if (args.reportPath) {
@@ -469,8 +476,9 @@ async function runPriceStage(api, args, config, report, totals) {
   }
   if (!gen.actions.length) log("без изменений");
 
-  // 4. согласованные проекты: спецификация, основное предложение, плановая цена
+  // 4. согласованные проекты: спецификация, основное предложение, плановая цена, топ продавцов Ozon
   const touched = new Map(); // projectId -> Set(componentId), если несколько строк плана ведут в один проект
+  const ozonByProject = new Map(); // projectId -> { project, lists[], log }
   for (const entry of data.projects) {
     const title = `${entry.brand} ${entry.model}${entry.gen ? ` ${entry.gen}` : ""}`;
     const r = section(`${title} — ${entry.ready}`);
@@ -495,31 +503,14 @@ async function runPriceStage(api, args, config, report, totals) {
         projects.push(project);
       }
       r.project = { id: project.id, name: project.name, article: project.article };
-      if (entry.kitRub != null) plog(`разъёмы на комплект: ${entry.kitCny} CNY ≈ ${entry.kitRub} ₽ (курс ${data.rate} × ${data.coef})`);
-      const isReal = !String(project.id).startsWith("planned:");
-      if (entry.sales?.qty) {
-        plog(`продажи Ozon: ${entry.sales.qty} шт/28дн на ${entry.sales.sum} ₽, ср. цена ${Math.round(entry.sales.avg)} ₽`);
-        const avgRub = Math.round(entry.sales.avg);
-        const sameSales =
-          isReal &&
-          Number(project.salesQty28d) === entry.sales.qty &&
-          Number(project.salesSumRub) === entry.sales.sum &&
-          Number(project.salesAvgPriceRub) === avgRub;
-        if (isReal && !sameSales) {
-          plog(`продажи: записать в проект (${project.salesQty28d != null ? "обновление" : "впервые"})`);
-          totals.salesUpdated++;
-          if (args.apply) {
-            const updated = await api.patch(`/api/projects/${project.id}`, {
-              salesQty28d: entry.sales.qty,
-              salesSumRub: entry.sales.sum,
-              salesAvgPriceRub: avgRub,
-            });
-            project.salesQty28d = updated.salesQty28d;
-            project.salesSumRub = updated.salesSumRub;
-            project.salesAvgPriceRub = updated.salesAvgPriceRub;
-          }
-        }
+      if (entry.kitRub != null) {
+        plog(
+          `разъёмы на комплект (разъём + пины + допы): ${entry.kitCny} CNY ≈ ${entry.kitRub} ₽ (курс ${data.rate} × ${data.coef})` +
+            (entry.fileKitRub != null && Math.abs(entry.fileKitRub - entry.kitRub) > 0.5 ? `; в своде — ${entry.fileKitRub} ₽` : ""),
+        )
       }
+      const isReal = !String(project.id).startsWith("planned:");
+      if (entry.sales?.qty) plog(`продажи Ozon: ${entry.sales.qty} шт/28дн на ${entry.sales.sum} ₽, ср. цена ${Math.round(entry.sales.avg)} ₽`);
       if (entry.missing) plog(`⚠ ${entry.missing}`);
       if (entry.note) plog(`примечание: ${entry.note}`);
 
@@ -565,11 +556,108 @@ async function runPriceStage(api, args, config, report, totals) {
           }
         }
       }
+      // Пины разъёмов из свода: их цена уже в цене разъёма → плановая цена 0, чтобы стоимость не была «частичной»
+      if (isReal) {
+        const priced = new Set();
+        for (const line of entry.lines) {
+          if (!line.main || !line.best) continue;
+          for (const comp of matchCatalog(catalog, line.oem)) priced.add(oemKey(comp.internalArticle));
+          priced.add(oemKey(line.oem));
+        }
+        const projectDrawings = await api.get(`/api/projects/${project.id}/drawings`);
+        const covered = coveredContacts(projectDrawings.flatMap((d) => d.connectors ?? []), priced);
+        for (const row of current) {
+          const housings = covered.get(oemKey(row.component?.internalArticle));
+          if (!housings || row.primaryOfferId || row.status === "not_required" || done.has(`pin:${row.id}`)) continue;
+          done.add(`pin:${row.id}`);
+          const patch = {};
+          if (row.plannedPrice == null) Object.assign(patch, { plannedPrice: 0, plannedCurrency: "CNY" });
+          const comment = INCLUDED_COMMENT(housings);
+          if ((!row.comment || row.comment.startsWith(PRICE_COMMENT_PREFIX) || row.comment.startsWith("Чертёж №")) && !row.comment?.includes(comment)) {
+            patch.comment = row.comment && !row.comment.startsWith(PRICE_COMMENT_PREFIX) ? `${row.comment} | ${comment}` : comment;
+          }
+          if (!Object.keys(patch).length) continue;
+          plog(`спецификация ~ ${row.component.internalArticle}: входит в цену разъёма ${housings.join(", ")} → плановая цена 0`);
+          totals.updated++;
+          if (args.apply) await api.patch(`/api/projects/${project.id}/components/${row.id}`, patch);
+        }
+      }
       if (r.actions.every((a) => !a.startsWith("спецификация"))) plog("спецификация: без изменений");
+      const oz = ozonByProject.get(project.id) ?? { project, lists: [], log: plog, r };
+      oz.lists.push(entry.ozon ?? []);
+      oz.sales = [...(oz.sales ?? []), entry.salesHistory ?? []];
+      oz.plan = [...(oz.plan ?? []), entry.sales].filter((x) => x?.qty);
+      ozonByProject.set(project.id, oz);
     } catch (e) {
       totals.errors++;
       r.errors.push(e.message);
       console.error(`    ✖ ошибка: ${e.message}`);
+    }
+  }
+
+  // 5. продажи рынка за 28 дней (Project.salesQty28d…): строки плана одного проекта складываются
+  for (const [projectId, oz] of ozonByProject) {
+    if (!oz.plan?.length || String(projectId).startsWith("planned:")) continue;
+    const qty = oz.plan.reduce((n, x) => n + x.qty, 0);
+    const sum = oz.plan.reduce((n, x) => n + x.sum, 0);
+    const avg = qty ? Math.round(sum / qty) : null;
+    const p = oz.project;
+    if (Number(p.salesQty28d) === qty && Number(p.salesSumRub) === sum && Number(p.salesAvgPriceRub) === avg) continue;
+    oz.log(`продажи: записать в проект ${qty} шт на ${sum} ₽ (${p.salesQty28d != null ? "обновление" : "впервые"})`);
+    totals.salesUpdated++;
+    if (args.apply) await api.patch(`/api/projects/${projectId}`, { salesQty28d: qty, salesSumRub: sum, salesAvgPriceRub: avg });
+  }
+
+  // 6. динамика продаж Ozon по периодам → блок «Динамика продаж Ozon» на «Обзоре»
+  for (const [projectId, oz] of ozonByProject) {
+    const periods = mergeSalesHistory(oz.sales ?? []);
+    if (!periods.length || String(projectId).startsWith("planned:")) continue;
+    try {
+      const q = args.apply ? "" : "?dryRun=1";
+      const r = await api.request("PUT", `/api/projects/${projectId}/sales-history${q}`, { source: "ozon", periods });
+      const last = periods.at(-1);
+      const label = { created: "загрузить", updated: "обновить", unchanged: "без изменений" }[r.status];
+      oz.log(`динамика продаж: ${label} (${periods.map((p) => `${p.period}: ${p.qty} шт`).join(", ")}; карточек в ${last.period}: ${last.cards} из ${last.cardsTotal})`);
+      if (r.status !== "unchanged") totals.salesUpdated++;
+    } catch (e) {
+      if (e.status === 404) {
+        oz.log("динамика продаж: сервер ещё без /sales-history — обновите сервер");
+      } else {
+        totals.errors++;
+        oz.r.errors.push(`Динамика продаж: ${e.message}`);
+      }
+    }
+  }
+
+  // 7. топ продавцов Ozon → «Конкуренты» проекта (блок «Топ-продавцы Ozon» на Обзоре)
+  for (const [projectId, oz] of ozonByProject) {
+    try {
+      const wanted = mergeOzon(oz.lists);
+      const isReal = !String(projectId).startsWith("planned:");
+      const current = isReal ? await api.get(`/api/projects/${projectId}/competitors`) : [];
+      const diff = diffCompetitors(current, wanted);
+      for (const c of diff.create) {
+        oz.log(`Ozon + ${c.sellerName}: ${c.productName} — ${c.price} ₽ (${c.comment.split(" · ")[0]})`);
+        totals.competitorsCreated++;
+        if (args.apply && isReal) await api.post(`/api/projects/${projectId}/competitors`, c);
+      }
+      for (const { row, payload } of diff.update) {
+        oz.log(`Ozon ~ ${payload.sellerName}: ${payload.comment.split(" · ")[0]}`);
+        totals.competitorsUpdated++;
+        if (args.apply) await api.patch(`/api/projects/${projectId}/competitors/${row.id}`, payload);
+      }
+      for (const row of diff.remove) {
+        oz.log(`Ozon − ${row.sellerName}: ${row.productName} (выпал из топа)`);
+        totals.competitorsUpdated++;
+        if (args.apply) await api.del(`/api/projects/${projectId}/competitors/${row.id}`);
+      }
+      if (!diff.create.length && !diff.update.length && !diff.remove.length && wanted.length) {
+        oz.log(`Ozon: топ-${wanted.length} продавцов без изменений`);
+      }
+    } catch (e) {
+      totals.errors++;
+      oz.r.errors.push(`Ozon: ${e.message}`);
+      console.error(`    ✖ Ozon: ${e.message}`);
     }
   }
 }

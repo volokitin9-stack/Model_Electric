@@ -142,6 +142,7 @@ def read_prices():
                     art = clean(ws.cell(rr, c).value)
                     moq = num(ws.cell(rr, c + 1).value)
                     price = num(ws.cell(rr, c + 2).value)
+                    kit_total = num(ws.cell(rr, c + 3).value)  # «Итого на комплект проводки» из свода (по основной строке)
                     if price is None and art is None:
                         continue
                     note = []
@@ -151,7 +152,7 @@ def read_prices():
                         note.append("нет цены")
                     if moq is None and price is not None:
                         note.append("нет MOQ")
-                    offers.append(dict(sup=sup, art=art, moq=moq, price=price, note="; ".join(note)))
+                    offers.append(dict(sup=sup, art=art, moq=moq, price=price, kit=kit_total, note="; ".join(note)))
                 if oem is None and not offers:
                     continue
                 if oem and oem.lower().startswith("i need"):
@@ -166,6 +167,149 @@ def best_offer(offers):
     good = [o for o in priced if o["art"]]
     pool = good or priced
     return min(pool, key=lambda o: o["price"]) if pool else None
+
+
+# Строки «Плана разработок», у которых модель/поколение в «Исходнике» Ozon записаны иначе
+OZON_ALIAS = {
+    "Niva Travel Classic / Comfort / Black|2020-2023": [("Niva Travel", "2020-2023")],
+    "Niva Travel Luxe / Luxe Off-road|2021-2025": [("Niva Travel", "2021-2025")],
+    "Niva Travel|2021-2023": [("Niva Travel", "2021-2023")],
+    "Granta SE|2011-": [("Granta", "2011-")],
+    "Rio|2017-2022": [("Rio SD", "2017-2022")],
+    "Tank 300|2021-": [("300", "2021-")],
+    "Solaris|2010-2017": [("Solaris SD", "2010-2017"), ("Solaris HB", "2010-2017")],
+    "Land Cruiser 150 Prado|2009-2024": [("Land Cruiser 150 Prado (левый руль)", "2009-2024"),
+                                         ("Land Cruiser 150 Prado (правый руль)", "2009-2024")],
+}
+OZON_TOP = 5  # сколько товаров на проект передаётся в приложение
+# В приложение («Топ-продавцы Ozon» проекта) передаются только товары этого продавца —
+# чтобы со страницы проекта сразу открывать его карточки на Ozon
+OZON_SELLER = "Фирма Концепт Авто"
+
+
+def nospace(v):
+    return re.sub(r"\s+", "", str(v or ""))
+
+
+# Период листа «Исходник» плана разработок (стандартный отчёт Ozon за 28 дней).
+# Следующие периоды — файлы sources/Ozon_sales_ГГГГ-ММ.xlsx (выгрузка Ozon «Аналитика → Товары»
+# без колонок марки/модели: карточки сопоставляются с моделями по ссылке из «Исходника»).
+BASE_PERIOD = "2026-10"
+OZON_SALES_GLOB = re.compile(r"^Ozon_sales_(\d{4}-\d{2})\.xlsx$")
+OZON_FIELDS = {"Название товара": "title", "Ссылка на товар": "url", "Продавец": "seller", "Бренд": "maker",
+               "Категория 3 уровня": "category", "Заказано на сумму, ₽": "sum", "Динамика оборота, %": "dyn",
+               "Заказано, штуки": "qty", "Средняя цена, ₽": "avg", "Минимальная цена, ₽": "min",
+               "Доля выкупа, %": "buyout", "Упущенные продажи": "lost", "Дней без остатка": "days_out",
+               "Остаток на конец периода, штуки": "stock", "Схема работы": "scheme", "Отзывы": "reviews",
+               "Рейтинг": "rating"}
+
+
+def read_ozon_periods():
+    """{период: {ссылка: строка}} по файлам sources/Ozon_sales_ГГГГ-ММ.xlsx."""
+    res = {}
+    folder = os.path.join(ROOT, "sources")
+    for name in sorted(os.listdir(folder)):
+        m = OZON_SALES_GLOB.match(name)
+        if not m:
+            continue
+        ws = load_workbook(os.path.join(folder, name), data_only=True, read_only=True).worksheets[0]
+        rows = ws.iter_rows(values_only=True)
+        header = [clean(h) for h in next(rows)]
+        idx = {OZON_FIELDS[h]: i for i, h in enumerate(header) if h in OZON_FIELDS}
+        data = {}
+        for r in rows:
+            rec = {k: r[i] for k, i in idx.items()}
+            url = clean(rec.get("url"))
+            if not url or url in data:
+                continue
+            for k in ("sum", "qty", "avg", "min", "lost", "stock", "reviews", "rating", "buyout"):
+                rec[k] = num(rec.get(k))
+            rec["dyn"] = num(rec.get("dyn"))  # «Нет данных» → None
+            for k in ("title", "seller", "maker", "category", "scheme", "days_out"):
+                rec[k] = clean(rec.get(k))
+            rec["url"] = url
+            data[url] = rec
+        res[m.group(1)] = data
+    return res
+
+
+def sales_history(cards, periods):
+    """Продажи модели по периодам. cards — карточки модели из «Исходника» (базовый период).
+    В следующих периодах учитываются только эти же карточки (по ссылке), а изменение
+    считается к тем же карточкам предыдущего периода — выгрузки разных месяцев
+    бывают разного охвата, сравнивать суммы «в лоб» нельзя."""
+    hist = []
+    prev = {c["url"]: c for c in cards}
+    total = len(cards)
+
+    def agg(rows):
+        qty = sum(r["qty"] or 0 for r in rows)
+        sm = sum(r["sum"] or 0 for r in rows)
+        own = [r for r in rows if r["seller"] == OZON_SELLER]
+        return dict(qty=round(qty), sum=round(sm), avg=round(sm / qty) if qty else None,
+                    ownQty=round(sum(r["qty"] or 0 for r in own)), ownSum=round(sum(r["sum"] or 0 for r in own)))
+
+    hist.append(dict(period=BASE_PERIOD, cards=total, cardsTotal=total, prevSameQty=None, prevSameSum=None, **agg(cards)))
+    for period in sorted(periods):
+        found = [periods[period][c["url"]] for c in cards if c["url"] in periods[period]]
+        same_prev = [prev[r["url"]] for r in found if r["url"] in prev]
+        hist.append(dict(period=period, cards=len(found), cardsTotal=total,
+                         prevSameQty=round(sum(r["qty"] or 0 for r in same_prev)),
+                         prevSameSum=round(sum(r["sum"] or 0 for r in same_prev)), **agg(found)))
+        prev = {r["url"]: r for r in found}
+    return hist
+
+
+def pct(new, old):
+    return round((new - old) / old * 100) if old else None
+
+
+def read_ozon():
+    """Лист «Исходник»: товары Ozon по моделям (продавец, бренд, заказы, цены). Дубли ссылок убираются."""
+    ws = load_workbook(PLAN, data_only=True, read_only=True)["Исходник"]
+    rows, seen = [], set()
+    for r in ws.iter_rows(min_row=3, values_only=True):
+        r = r[1:]
+        if not r[0] or not r[4] or r[4] in seen:
+            continue
+        seen.add(r[4])
+        rows.append(dict(title=clean(r[0]), brand=clean(r[1]), model=clean(r[2]), gen=nospace(r[3]), url=clean(r[4]),
+                         seller=clean(r[5]), maker=clean(r[6]), category=clean(r[7]), sum=num(r[8]) or 0,
+                         qty=num(r[9]) or 0, avg=num(r[10]), min=num(r[11]), scheme=clean(r[12]), created=clean(r[14])))
+    return rows
+
+
+def ozon_for(p, ozon):
+    keys = OZON_ALIAS.get(f"{p['model']}|{nospace(p['gen'])}", [(p["model"], nospace(p["gen"]))])
+    keys = {(m, nospace(g)) for m, g in keys}
+    hit = [o for o in ozon if (o["brand"] or "").lower() == p["brand"].lower() and (o["model"], o["gen"]) in keys]
+    return sorted(hit, key=lambda o: (-o["qty"], -o["sum"]))
+
+
+def rub(v):
+    return f"{v:,.0f}".replace(",", " ") if v is not None else "—"
+
+
+def ozon_comment(o, rank, last=None, last_period=None):
+    """Строка для блока «Топ-продавцы Ozon»: свежий период, если карточка есть в его выгрузке."""
+    if last is not None:
+        d = pct(last["qty"] or 0, o["qty"])
+        parts = [f"Ozon #{rank}: {last_period} — заказано {(last['qty'] or 0):g} шт на {rub(last['sum'])} ₽ "
+                 f"({BASE_PERIOD}: {o['qty']:g} шт{'' if d is None else f', {d:+d}%'})"]
+        if last.get("stock") is not None:
+            parts.append(f"остаток {last['stock']:g} шт")
+        if last.get("rating"):
+            parts.append(f"рейтинг {last['rating']:g}" + (f" ({last['reviews']:g} отз.)" if last.get("reviews") else ""))
+        if last.get("min"):
+            parts.append(f"мин. цена {rub(last['min'])} ₽")
+        return " · ".join(parts)
+    parts = [f"Ozon #{rank}: {BASE_PERIOD} — заказано {o['qty']:g} шт на {rub(o['sum'])} ₽"
+             + (f" (в выгрузке {last_period} карточки нет)" if last_period else "")]
+    if o["min"]:
+        parts.append(f"мин. цена {rub(o['min'])} ₽")
+    parts += [x for x in (o["maker"] and f"бренд {o['maker']}", o["category"], o["scheme"],
+                          o["created"] and f"карточка с {o['created']}") if x]
+    return " · ".join(parts)
 
 
 def read_plan():
@@ -218,6 +362,11 @@ def main():
     k = rate * coef
     dpn = drawing_pns()
     plan = read_plan()
+    ozon = read_ozon()
+    periods = read_ozon_periods()
+    last_period = max(periods) if periods else None
+    dyn_rows, card_rows = [], []
+    ozon_rows = []
 
     up_rows, up_fill, proj_rows, proj_fill, remarks = [], [], [], [], []
     uid = 0
@@ -304,6 +453,10 @@ def main():
                 alt_costs.append(f"{variant}: {round(v_cny * k, 2)} ₽" + ("" if v_ok else " (не все цены)"))
         kit_rows = [e[0] if isinstance(e, tuple) else e for e in (variants[0][1] if variants else [])]
         bt = blocks[kit_rows[0]]["bt"] if kit_rows else None
+        main_entries = variants[0][1] if variants else []
+        file_kit = (round(sum(blocks[e]["file_total"] for e in dict.fromkeys(main_entries)), 2)
+                    if main_entries and all(isinstance(e, int) and blocks[e]["file_total"] for e in main_entries)
+                    else None)
         kit_rub = round(kit_cny * k, 2) if n_lines and n_noprice < n_lines else None
         missing = []
         if not p["approved"]:
@@ -331,16 +484,54 @@ def main():
             ready = "Нет данных"
         share = round(kit_rub / p["avg"] * 100, 2) if kit_rub and p["avg"] else None
         if p["approved"]:
+            last = periods.get(last_period, {})
+            mine_all = [o for o in ozon_for(p, ozon) if o["seller"] == OZON_SELLER]
+            # место — по свежему периоду (если карточки в нём нет — после найденных)
+            mine_all.sort(key=lambda o: (o["url"] not in last, -((last.get(o["url"]) or {}).get("qty") or 0), -o["qty"]))
+            top = mine_all[:OZON_TOP]
             json_projects.append(dict(
+                ozon=[dict(seller=o["seller"], product=o["title"], url=o["url"],
+                           price=(last.get(o["url"]) or {}).get("avg") or o["avg"],
+                           qty=(last.get(o["url"]) or {}).get("qty") or 0 if o["url"] in last else o["qty"],
+                           sum=o["sum"], comment=ozon_comment(o, i + 1, last.get(o["url"]), last_period))
+                      for i, o in enumerate(top)],
+                salesHistory=sales_history(ozon_for(p, ozon), periods),
                 key=f"plan-{p['row']}", group=p["group"], brand=p["brand"], model=p["model"], gen=p["gen"],
                 drawings=drawings, ready=ready, missing="; ".join(missing) or None,
                 note="; ".join(x for x in (note, p["note"]) if x) or None,
                 sales=dict(qty=p["qty"], sum=p["sum"], avg=p["avg"]), kitCny=round(kit_cny, 4) if kit_rub else None,
-                kitRub=kit_rub, lines=[ln for ln in jlines if ln["oem"]]))
+                kitRub=kit_rub, fileKitRub=file_kit, lines=[ln for ln in jlines if ln["oem"]]))
+        sellers = ozon_for(p, ozon)
+        hist = sales_history(sellers, periods)
+        if sellers:
+            row = [p["group"], p["brand"], p["model"], p["gen"], "Да" if p["approved"] else "Нет"]
+            for h in hist:
+                row += [h["qty"], h["sum"], h["ownQty"], f"{h['cards']} из {h['cardsTotal']}"]
+            lh = hist[-1]
+            row += [pct(lh["qty"], lh["prevSameQty"]) if lh["prevSameQty"] is not None else None,
+                    pct(lh["sum"], lh["prevSameSum"]) if lh["prevSameSum"] is not None else None]
+            dyn_rows.append(row)
+            for o in sellers:
+                lst = periods.get(last_period, {}).get(o["url"]) if last_period else None
+                card_rows.append([p["brand"], p["model"], p["gen"], "Да" if p["approved"] else "Нет", o["seller"],
+                                  o["title"], o["qty"], o["sum"],
+                                  (lst or {}).get("qty"), (lst or {}).get("sum"),
+                                  pct((lst or {}).get("qty") or 0, o["qty"]) if lst else None,
+                                  (lst or {}).get("dyn"), (lst or {}).get("avg"), (lst or {}).get("stock"),
+                                  (lst or {}).get("days_out"), (lst or {}).get("lost"), (lst or {}).get("rating"),
+                                  (lst or {}).get("reviews"), "есть" if lst else "нет в выгрузке", o["url"]])
+        for i, o in enumerate(sellers):
+            ozon_rows.append([p["group"], p["brand"], p["model"], p["gen"], "Да" if p["approved"] else "Нет", i + 1,
+                              o["seller"], o["maker"], o["title"], o["category"], o["qty"], o["sum"], o["avg"], o["min"],
+                              o["scheme"], o["created"], o["url"]])
+        mine = [o for o in sellers if o["seller"] == OZON_SELLER]
+        top_seller = (f"{sellers[0]['seller']} — {sellers[0]['qty']:g} шт, {rub(sellers[0]['avg'])} ₽"
+                      if sellers else None)
+        mine_links = "\n".join(f"{o['url']} — {o['qty']:g} шт, {rub(o['avg'])} ₽" for o in mine) or None
         proj_rows.append([p["group"], p["brand"], p["model"], p["gen"], "Да" if p["approved"] else "Нет",
-                          p["qty"], p["sum"], p["avg"], p["kind"], ", ".join(map(str, drawings)) or None,
+                          p["qty"], p["sum"], p["avg"], top_seller, len(sellers) or None, mine_links, p["kind"], ", ".join(map(str, drawings)) or None,
                           ", ".join(dict.fromkeys(blocks[r]["name"] for r in kit_rows)) or None, n_lines or None,
-                          round(kit_cny, 3) if kit_rub else None, kit_rub, "; ".join(alt_costs) or None, bt, share,
+                          round(kit_cny, 3) if kit_rub else None, kit_rub, file_kit, "; ".join(alt_costs) or None, bt, share,
                           ready,
                           "; ".join(missing) or None, "; ".join(x for x in (note, p["note"]) if x) or None])
         proj_fill.append({"Готов к загрузке": OKF, "Готов (предварительно)": OKF, "Готов (2 варианта)": OKF,
@@ -358,7 +549,7 @@ def main():
                 offer_rows.append([blk["name"], ln["row"], ln["side"], ln["role"], ln["oem"], ln["qty"], o["sup"],
                                    o["art"], o["moq"], o["price"],
                                    round(o["price"] * ln["qty"], 4) if o["price"] is not None else None,
-                                   "Да" if o is best else None, o["note"] or None])
+                                   o["kit"], "Да" if o is best else None, o["note"] or None])
 
     # Замечания по своду цен
     for br, blk in blocks.items():
@@ -393,28 +584,55 @@ def main():
     write_sheet(wb, "Загрузка",
                 ["ID", "Группа", "Марка", "Модель", "Поколение", "Согласовано", "№ чертежа", "Вариант",
                  "Блок свода цен", "Сторона", "Роль", "OEM артикул", "Кол-во на комплект", "Сверка с чертежом",
-                 "Поставщик (лучшая цена)", "Артикул поставщика", "MOQ", "Цена, CNY", "Сумма на комплект, CNY",
+                 "Поставщик (лучшая цена)", "Артикул поставщика", "MOQ", "Цена разъёма (корпус + пины + допы), CNY",
+                 "Сумма на комплект, CNY",
                  "Сумма на комплект, ₽", "Предложений", "Альтернативы (поставщик: артикул — цена CNY)",
                  "Статус", "Замечание"],
                 up_rows, [5, 10, 11, 22, 11, 11, 9, 12, 26, 8, 9, 18, 9, 18, 22, 22, 7, 9, 11, 11, 9, 60, 10, 45],
                 up_fill, first=True)
     write_sheet(wb, "Проекты",
                 ["Группа", "Марка", "Модель", "Поколение", "Согласовано", "Заказано, шт", "Заказано, ₽",
-                 "Ср. цена продажи, ₽", "Тип проводки", "№ чертежа", "Блок свода цен", "Позиций разъёмов",
-                 "Разъёмы на комплект, CNY", "Разъёмы на комплект, ₽", "Альтернативный вариант, ₽",
+                 "Ср. цена продажи, ₽", "Топ-продавец Ozon (заказано, ср. цена)",
+                 "Товаров на Ozon", f"Ссылки {OZON_SELLER} (в приложение)", "Тип проводки", "№ чертежа", "Блок свода цен", "Позиций разъёмов",
+                 "Разъёмы на комплект, CNY", "Разъёмы на комплект, ₽", "Итог на комплект по своду (как в файле), ₽",
+                 "Альтернативный вариант, ₽",
                  "Цена первичный анализ, ₽",
                  "Доля разъёмов в цене продажи, %", "Готовность", "Чего не хватает", "Комментарий"],
-                proj_rows, [10, 11, 28, 13, 11, 10, 12, 11, 30, 9, 26, 9, 11, 11, 40, 11, 11, 15, 40, 50], proj_fill)
+                proj_rows, [10, 11, 28, 13, 11, 10, 12, 11, 34, 9, 50, 30, 9, 26, 9, 11, 11, 13, 40, 11, 11, 15, 40, 50], proj_fill)
     write_sheet(wb, "Цены поставщиков",
                 ["Блок свода цен", "Строка", "Сторона", "Роль", "OEM артикул", "Кол-во на комплект", "Поставщик",
-                 "Артикул поставщика", "MOQ", "Цена, CNY", "Сумма на комплект, CNY", "Лучшая", "Замечание"],
-                offer_rows, [26, 7, 8, 9, 18, 9, 24, 24, 7, 9, 11, 8, 35])
+                 "Артикул поставщика", "MOQ", "Цена разъёма (корпус + пины + допы), CNY", "Сумма на комплект, CNY",
+                 "Итого на комплект проводки (из свода), CNY", "Лучшая", "Замечание"],
+                offer_rows, [26, 7, 8, 9, 18, 9, 24, 24, 7, 12, 11, 13, 8, 35])
+    if dyn_rows:
+        hdr = ["Группа", "Марка", "Модель", "Поколение", "Согласовано"]
+        for per in [BASE_PERIOD] + sorted(periods):
+            hdr += [f"{per}: заказано, шт", f"{per}: на сумму, ₽", f"{per}: {OZON_SELLER}, шт", f"{per}: карточек"]
+        hdr += [f"Δ шт {last_period or ''} к пред. (те же карточки), %", "Δ ₽ (те же карточки), %"]
+        ws_d = write_sheet(wb, "Динамика продаж", hdr, dyn_rows, [10, 11, 26, 12, 11] + [11] * (len(hdr) - 7) + [14, 12],
+                           [OKF if (r[-2] or 0) > 0 else (BAD if (r[-2] or 0) < 0 else None) for r in dyn_rows])
+        write_sheet(wb, "Динамика по карточкам",
+                    ["Марка", "Модель", "Поколение", "Согласовано", "Продавец", "Товар",
+                     f"{BASE_PERIOD}: шт", f"{BASE_PERIOD}: ₽", f"{last_period}: шт", f"{last_period}: ₽",
+                     "Δ шт, %", "Динамика оборота Ozon, %", "Ср. цена, ₽", "Остаток, шт", "Дней без остатка",
+                     "Упущенные продажи, ₽", "Рейтинг", "Отзывы", f"В выгрузке {last_period}", "Ссылка"],
+                    card_rows, [11, 24, 12, 11, 22, 40, 9, 10, 9, 10, 8, 10, 10, 9, 10, 11, 8, 8, 12, 38],
+                    [OKF if r[4] == OZON_SELLER else None for r in card_rows])
+    write_sheet(wb, "Ozon продавцы",
+                ["Группа", "Марка", "Модель", "Поколение", "Согласовано", "Место", "Продавец", "Бренд", "Товар",
+                 "Категория", "Заказано, шт", "Заказано, ₽", "Ср. цена, ₽", "Мин. цена, ₽", "Схема", "Карточка с",
+                 "Ссылка"], ozon_rows, [10, 11, 26, 12, 11, 7, 26, 14, 40, 26, 10, 12, 11, 11, 9, 12, 40],
+                [OKF if r[6] == OZON_SELLER else None for r in ozon_rows])
     write_sheet(wb, "Замечания", ["Раздел", "Объект", "Замечание"], remarks, [12, 30, 100])
     write_sheet(wb, "Параметры", ["Параметр", "Значение"], [
         ["Дата выгрузки", date.today().isoformat()],
         ["Курс CNY → ₽ (из свода, BS1)", rate],
         ["Коэффициент накладных (из свода, BT1)", coef],
         ["Сумма, ₽", "Сумма CNY × курс × коэффициент"],
+        ["Цена разъёма в своде", "Комплект на один разъём: корпус + пины + необходимые допы. Пины и допы "
+                                 "отдельно не оцениваются (в проекте — плановая цена 0, «входит в цену разъёма»)"],
+        ["Итог на комплект по своду", "«Итого на комплект проводки» из свода: кол-во × цена основного разъёма + "
+                                      "доп. разъём; итог свода = (male + female) × курс × коэффициент"],
         ["Лучшая цена", "Минимальная цена за разъём среди предложений с артикулом поставщика; "
                         "если таких нет — среди всех предложений (с замечанием)"],
         ["Согласовано", "Зелёная заливка модели на листе «План разработок»"],

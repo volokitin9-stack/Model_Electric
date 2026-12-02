@@ -2,6 +2,7 @@ import { useQuery } from "@tanstack/react-query";
 import { StatusBadge } from "@/components/status-badge";
 import { ProjectImageBlock } from "@/components/project-image-block";
 import { ProjectCompetitorBlock } from "@/components/project-competitor-block";
+import { ProjectSalesHistoryBlock } from "@/components/project-sales-history-block";
 import { Button } from "@/components/ui/button";
 import { api } from "@/lib/api";
 import type { Project } from "@/lib/types";
@@ -50,6 +51,8 @@ export function ProjectOverviewTab({ project, onViewComponents }: { project: Pro
           (отчёт Ozon), не календарный месяц.
         </p>
       )}
+
+      <ProjectSalesHistoryBlock projectId={project.id} />
 
       <div className="grid grid-cols-1 gap-4 lg:grid-cols-[320px_1fr]">
         <div className="flex flex-col gap-4">

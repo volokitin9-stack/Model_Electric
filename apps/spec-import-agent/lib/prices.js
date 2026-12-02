@@ -142,3 +142,98 @@ export function samePrice(current, offer) {
     (current.minimumOrderQuantity ?? null) === (offer.moq ?? null)
   );
 }
+
+/**
+ * Пины, стоимость которых уже входит в цену разъёма: в своде цена
+ * разъёма — это комплект «корпус + пины + необходимые допы».
+ * Пин считается покрытым, если каждый разъём чертежа, где он стоит,
+ * есть в своде с ценой. Строки чертежа без корпуса (отдельные пины)
+ * разъёму не приписываются и на решение не влияют.
+ * Возвращает Map: oemKey пина -> [корпуса, в цену которых он входит].
+ */
+export function coveredContacts(connectors, pricedHousingKeys) {
+  const byContact = new Map();
+  for (const c of connectors) {
+    const housing = c.housingPn && !/^[—-]$/.test(c.housingPn.trim()) ? c.housingPn.trim() : null;
+    const contact = c.contactPn && !/^([—-]|не указан)$/i.test(c.contactPn.trim()) ? c.contactPn.trim() : null;
+    if (!housing || !contact) continue;
+    const k = oemKey(contact);
+    const entry = byContact.get(k) ?? { housings: new Set(), allPriced: true };
+    entry.housings.add(housing);
+    if (!pricedHousingKeys.has(oemKey(housing))) entry.allPriced = false;
+    byContact.set(k, entry);
+  }
+  const out = new Map();
+  for (const [k, e] of byContact) if (e.allPriced) out.set(k, [...e.housings]);
+  return out;
+}
+
+export const INCLUDED_COMMENT = (housings) =>
+  `${PRICE_COMMENT_PREFIX} входит в цену разъёма ${housings.join(", ")} (цена свода = разъём + пины + допы)`;
+
+/** Комментарий конкурента, который пишет этот этап: «Ozon #<место>: …». */
+export const OZON_PREFIX = /^Ozon #(\d+):/;
+
+/**
+ * Топ продавцов Ozon проекта: несколько строк плана могут вести в один
+ * проект (Granta SE и LB → чертёж №4) — объединяем по ссылке, сортируем
+ * по заказам и заново нумеруем места.
+ */
+export function mergeOzon(lists, top = 5) {
+  const byUrl = new Map();
+  for (const o of lists.flat()) if (o?.url && !byUrl.has(o.url)) byUrl.set(o.url, o);
+  return [...byUrl.values()]
+    .sort((a, b) => b.qty - a.qty || b.sum - a.sum)
+    .slice(0, top)
+    .map((o, i) => ({ ...o, comment: o.comment.replace(OZON_PREFIX, `Ozon #${i + 1}:`) }));
+}
+
+/**
+ * Что сделать с конкурентами проекта: создать новые, обновить свои
+ * (комментарий «Ozon #…»), удалить свои, выпавшие из топа. Добавленные
+ * вручную (без «Ozon #») не трогаем.
+ */
+export function diffCompetitors(current, wanted) {
+  const create = [];
+  const update = [];
+  const keep = new Set();
+  for (const w of wanted) {
+    const row = current.find((c) => c.productUrl === w.url);
+    const payload = { sellerName: w.seller, productName: w.product, productUrl: w.url, price: w.price, currency: "RUB", comment: w.comment };
+    if (!row) {
+      create.push(payload);
+      continue;
+    }
+    keep.add(row.id);
+    if (!OZON_PREFIX.test(row.comment ?? "")) continue; // запись правили вручную — не трогаем
+    const same =
+      row.sellerName === payload.sellerName &&
+      row.productName === payload.productName &&
+      Number(row.price ?? NaN) === Number(payload.price ?? NaN) &&
+      row.comment === payload.comment;
+    if (!same) update.push({ row, payload });
+  }
+  const remove = current.filter((c) => !keep.has(c.id) && OZON_PREFIX.test(c.comment ?? ""));
+  return { create, update, remove };
+}
+
+/**
+ * История продаж проекта: если в один проект ведут несколько строк плана
+ * (Granta SE и LB → чертёж №4), периоды складываются.
+ */
+export function mergeSalesHistory(lists) {
+  const byPeriod = new Map();
+  const add = (a, b) => (a == null && b == null ? null : (a ?? 0) + (b ?? 0));
+  for (const h of lists.flat()) {
+    if (!h?.period) continue;
+    const cur = byPeriod.get(h.period);
+    if (!cur) {
+      byPeriod.set(h.period, { ...h });
+      continue;
+    }
+    for (const k of ["qty", "sum", "ownQty", "ownSum", "cards", "cardsTotal", "prevSameQty", "prevSameSum"]) cur[k] = add(cur[k], h[k]);
+  }
+  return [...byPeriod.values()]
+    .sort((a, b) => a.period.localeCompare(b.period))
+    .map((h) => ({ ...h, avg: h.qty ? Math.round(h.sum / h.qty) : null }));
+}
