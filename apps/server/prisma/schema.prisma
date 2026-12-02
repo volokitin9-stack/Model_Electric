@@ -60,6 +60,7 @@ model Project {
   competitors ProjectCompetitor[]
   images     ProjectImage[]
   drawings   ProjectDrawing[]
+  salesPeriods ProjectSalesPeriod[]
 
   @@index([overallStatus])
   @@index([plannedDate])
@@ -414,4 +415,33 @@ model DrawingNote {
   recommendation String?
 
   @@index([drawingId])
+}
+
+// ---------------------------------------------------------------------
+// Динамика продаж Ozon по периодам (блок «Динамика продаж Ozon» на
+// «Обзоре»). Пишет spec-import-agent из export/price_import.json
+// (tools/build_upload.py: «Исходник» плана + sources/Ozon_sales_ГГГГ-ММ.xlsx).
+// Выгрузки разных месяцев разного охвата, поэтому изменение к прошлому
+// периоду считается по тем же карточкам: prevSameQty/prevSameSum —
+// продажи предыдущего периода у карточек, найденных в этом.
+// ---------------------------------------------------------------------
+model ProjectSalesPeriod {
+  id          String   @id @default(cuid())
+  projectId   String
+  project     Project  @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  source      String   @default("ozon")
+  period      String   // "ГГГГ-ММ", отчёт Ozon за 28 дней
+  qty         Int      // заказано, шт (все продавцы, карточки модели)
+  sumRub      Decimal
+  avgPriceRub Decimal?
+  ownQty      Int?     // в т.ч. «Фирма Концепт Авто»
+  ownSumRub   Decimal?
+  cards       Int      // карточек модели в выгрузке периода
+  cardsTotal  Int      // карточек модели всего (базовый период)
+  prevSameQty Int?
+  prevSameSum Decimal?
+  updatedAt   DateTime @updatedAt
+
+  @@unique([projectId, source, period])
+  @@index([projectId])
 }

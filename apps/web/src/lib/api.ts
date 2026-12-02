@@ -15,6 +15,7 @@ import type {
   Project,
   ProjectComponent,
   ProjectCompetitor,
+  ProjectSalesPeriod,
   ProjectDrawing,
   ProjectImage,
   ProjectInput,
@@ -170,6 +171,7 @@ export const api = {
     request<void>(`/projects/${projectId}/images/${imageId}`, { method: "DELETE" }),
 
   listProjectCompetitors: (projectId: string) => request<ProjectCompetitor[]>(`/projects/${projectId}/competitors`),
+  listProjectSalesHistory: (projectId: string) => request<ProjectSalesPeriod[]>(`/projects/${projectId}/sales-history`),
   createProjectCompetitor: (projectId: string, data: Record<string, unknown>) =>
     request<ProjectCompetitor>(`/projects/${projectId}/competitors`, { method: "POST", body: JSON.stringify(data) }),
   updateProjectCompetitor: (projectId: string, id: string, data: Record<string, unknown>) =>

@@ -178,3 +178,34 @@ test("export/price_import.json: у согласованных проектов �
   assert.ok(niva.ozon.every((x) => x.url.startsWith("https://www.ozon.ru/") && x.seller));
   assert.ok(niva.ozon[0].qty >= niva.ozon.at(-1).qty);
 });
+
+test("mergeSalesHistory: периоды строк плана одного проекта складываются", async () => {
+  const { mergeSalesHistory } = await import("../lib/prices.js");
+  const se = [
+    { period: "2026-10", qty: 99, sum: 230055, ownQty: 38, ownSum: 1, cards: 8, cardsTotal: 8, prevSameQty: null, prevSameSum: null },
+    { period: "2026-11", qty: 107, sum: 209823, ownQty: 47, ownSum: 2, cards: 4, cardsTotal: 8, prevSameQty: 83, prevSameSum: 100 },
+  ];
+  const lb = [
+    { period: "2026-10", qty: 48, sum: 99692, ownQty: 0, ownSum: 0, cards: 2, cardsTotal: 2, prevSameQty: null, prevSameSum: null },
+    { period: "2026-11", qty: 25, sum: 46664, ownQty: 0, ownSum: 0, cards: 1, cardsTotal: 2, prevSameQty: 45, prevSameSum: 50 },
+  ];
+  const m = mergeSalesHistory([se, lb]);
+  assert.deepEqual(m.map((p) => p.period), ["2026-10", "2026-11"]);
+  assert.equal(m[0].qty, 147);
+  assert.equal(m[0].prevSameQty, null);
+  assert.equal(m[1].qty, 132);
+  assert.equal(m[1].prevSameQty, 128);
+  assert.equal(m[1].cards, 5);
+  assert.equal(m[1].avg, Math.round(256487 / 132));
+});
+
+test("export/price_import.json: история продаж по периодам у согласованных проектов", { skip: !fs.existsSync(PRICES) }, () => {
+  const data = JSON.parse(fs.readFileSync(PRICES, "utf8"));
+  const withHist = data.projects.filter((p) => p.salesHistory?.length);
+  assert.ok(withHist.length > 0);
+  for (const p of withHist) {
+    const [base, ...rest] = p.salesHistory;
+    assert.equal(base.cards, base.cardsTotal, `${p.model}: в базовом периоде все карточки`);
+    for (const h of rest) assert.ok(h.cards <= h.cardsTotal && h.prevSameQty != null, `${p.model} ${h.period}`);
+  }
+});

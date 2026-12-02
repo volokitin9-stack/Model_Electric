@@ -234,6 +234,26 @@ export type ExportPreview = {
 
 export type ProjectImage = { id: string; projectId: string; imagePath: string; mimeType: string; sizeBytes: number; uploadedAt: string };
 
+// Период продаж Ozon (отчёт за 28 дней), см. ProjectSalesPeriod в schema.prisma.
+// Decimal-поля приходят строками. prevSame* — продажи предыдущего периода
+// у тех же карточек: изменение считается только по ним.
+export type ProjectSalesPeriod = {
+  id: string;
+  projectId: string;
+  source: string;
+  period: string;
+  qty: number;
+  sumRub: string;
+  avgPriceRub: string | null;
+  ownQty: number | null;
+  ownSumRub: string | null;
+  cards: number;
+  cardsTotal: number;
+  prevSameQty: number | null;
+  prevSameSum: string | null;
+  updatedAt: string;
+};
+
 export type ProjectCompetitor = {
   id: string;
   projectId: string;

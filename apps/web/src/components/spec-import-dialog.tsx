@@ -28,6 +28,8 @@ export function SpecImportDialog({ open, onOpenChange }: { open: boolean; onOpen
       qc.invalidateQueries({ queryKey: ["components"] });
       qc.invalidateQueries({ queryKey: ["cross-references"] });
       qc.invalidateQueries({ queryKey: ["changelog"] });
+      qc.invalidateQueries({ queryKey: ["project-sales-history"] });
+      qc.invalidateQueries({ queryKey: ["project-competitors"] });
     },
     onError: (e: Error) => setError(e.message),
   });

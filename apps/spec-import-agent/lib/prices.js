@@ -216,3 +216,24 @@ export function diffCompetitors(current, wanted) {
   const remove = current.filter((c) => !keep.has(c.id) && OZON_PREFIX.test(c.comment ?? ""));
   return { create, update, remove };
 }
+
+/**
+ * История продаж проекта: если в один проект ведут несколько строк плана
+ * (Granta SE и LB → чертёж №4), периоды складываются.
+ */
+export function mergeSalesHistory(lists) {
+  const byPeriod = new Map();
+  const add = (a, b) => (a == null && b == null ? null : (a ?? 0) + (b ?? 0));
+  for (const h of lists.flat()) {
+    if (!h?.period) continue;
+    const cur = byPeriod.get(h.period);
+    if (!cur) {
+      byPeriod.set(h.period, { ...h });
+      continue;
+    }
+    for (const k of ["qty", "sum", "ownQty", "ownSum", "cards", "cardsTotal", "prevSameQty", "prevSameSum"]) cur[k] = add(cur[k], h[k]);
+  }
+  return [...byPeriod.values()]
+    .sort((a, b) => a.period.localeCompare(b.period))
+    .map((h) => ({ ...h, avg: h.qty ? Math.round(h.sum / h.qty) : null }));
+}

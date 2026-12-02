@@ -41,6 +41,7 @@ import {
   matchCatalog,
   matchPriceProject,
   mergeOzon,
+  mergeSalesHistory,
   nextSupplierCode,
   offerArticle,
   oemKey,
@@ -509,29 +510,7 @@ async function runPriceStage(api, args, config, report, totals) {
         )
       }
       const isReal = !String(project.id).startsWith("planned:");
-      if (entry.sales?.qty) {
-        plog(`продажи Ozon: ${entry.sales.qty} шт/28дн на ${entry.sales.sum} ₽, ср. цена ${Math.round(entry.sales.avg)} ₽`);
-        const avgRub = Math.round(entry.sales.avg);
-        const sameSales =
-          isReal &&
-          Number(project.salesQty28d) === entry.sales.qty &&
-          Number(project.salesSumRub) === entry.sales.sum &&
-          Number(project.salesAvgPriceRub) === avgRub;
-        if (isReal && !sameSales) {
-          plog(`продажи: записать в проект (${project.salesQty28d != null ? "обновление" : "впервые"})`);
-          totals.salesUpdated++;
-          if (args.apply) {
-            const updated = await api.patch(`/api/projects/${project.id}`, {
-              salesQty28d: entry.sales.qty,
-              salesSumRub: entry.sales.sum,
-              salesAvgPriceRub: avgRub,
-            });
-            project.salesQty28d = updated.salesQty28d;
-            project.salesSumRub = updated.salesSumRub;
-            project.salesAvgPriceRub = updated.salesAvgPriceRub;
-          }
-        }
-      }
+      if (entry.sales?.qty) plog(`продажи Ozon: ${entry.sales.qty} шт/28дн на ${entry.sales.sum} ₽, ср. цена ${Math.round(entry.sales.avg)} ₽`);
       if (entry.missing) plog(`⚠ ${entry.missing}`);
       if (entry.note) plog(`примечание: ${entry.note}`);
 
@@ -606,6 +585,8 @@ async function runPriceStage(api, args, config, report, totals) {
       if (r.actions.every((a) => !a.startsWith("спецификация"))) plog("спецификация: без изменений");
       const oz = ozonByProject.get(project.id) ?? { project, lists: [], log: plog, r };
       oz.lists.push(entry.ozon ?? []);
+      oz.sales = [...(oz.sales ?? []), entry.salesHistory ?? []];
+      oz.plan = [...(oz.plan ?? []), entry.sales].filter((x) => x?.qty);
       ozonByProject.set(project.id, oz);
     } catch (e) {
       totals.errors++;
@@ -614,7 +595,41 @@ async function runPriceStage(api, args, config, report, totals) {
     }
   }
 
-  // 5. топ продавцов Ozon → «Конкуренты» проекта (блок «Топ-продавцы Ozon» на Обзоре)
+  // 5. продажи рынка за 28 дней (Project.salesQty28d…): строки плана одного проекта складываются
+  for (const [projectId, oz] of ozonByProject) {
+    if (!oz.plan?.length || String(projectId).startsWith("planned:")) continue;
+    const qty = oz.plan.reduce((n, x) => n + x.qty, 0);
+    const sum = oz.plan.reduce((n, x) => n + x.sum, 0);
+    const avg = qty ? Math.round(sum / qty) : null;
+    const p = oz.project;
+    if (Number(p.salesQty28d) === qty && Number(p.salesSumRub) === sum && Number(p.salesAvgPriceRub) === avg) continue;
+    oz.log(`продажи: записать в проект ${qty} шт на ${sum} ₽ (${p.salesQty28d != null ? "обновление" : "впервые"})`);
+    totals.salesUpdated++;
+    if (args.apply) await api.patch(`/api/projects/${projectId}`, { salesQty28d: qty, salesSumRub: sum, salesAvgPriceRub: avg });
+  }
+
+  // 6. динамика продаж Ozon по периодам → блок «Динамика продаж Ozon» на «Обзоре»
+  for (const [projectId, oz] of ozonByProject) {
+    const periods = mergeSalesHistory(oz.sales ?? []);
+    if (!periods.length || String(projectId).startsWith("planned:")) continue;
+    try {
+      const q = args.apply ? "" : "?dryRun=1";
+      const r = await api.request("PUT", `/api/projects/${projectId}/sales-history${q}`, { source: "ozon", periods });
+      const last = periods.at(-1);
+      const label = { created: "загрузить", updated: "обновить", unchanged: "без изменений" }[r.status];
+      oz.log(`динамика продаж: ${label} (${periods.map((p) => `${p.period}: ${p.qty} шт`).join(", ")}; карточек в ${last.period}: ${last.cards} из ${last.cardsTotal})`);
+      if (r.status !== "unchanged") totals.salesUpdated++;
+    } catch (e) {
+      if (e.status === 404) {
+        oz.log("динамика продаж: сервер ещё без /sales-history — обновите сервер");
+      } else {
+        totals.errors++;
+        oz.r.errors.push(`Динамика продаж: ${e.message}`);
+      }
+    }
+  }
+
+  // 7. топ продавцов Ozon → «Конкуренты» проекта (блок «Топ-продавцы Ozon» на Обзоре)
   for (const [projectId, oz] of ozonByProject) {
     try {
       const wanted = mergeOzon(oz.lists);
